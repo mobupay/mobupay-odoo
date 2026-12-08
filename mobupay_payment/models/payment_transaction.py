@@ -88,13 +88,24 @@ class PaymentTransaction(models.Model):
     def _mobupay_poll(self, min_interval_seconds=2):
         """Relit l'etat REEL du paiement aupres de l'API, et l'applique.
 
-        Ne leve JAMAIS : une reprise qui echoue doit laisser la page de statut
-        s'afficher, pas la casser.
+        Une API injoignable ne leve pas : la reprise est abandonnee en silence. Une
+        erreur de BASE, en revanche, remonte -- `_record` ecrit, et peut se heurter a une
+        tache d'Odoo qui tient la transaction (BUG-00780) : le controleur de retour la
+        confine dans un savepoint, et laisse Odoo rejouer une erreur de concurrence.
         """
         for tx in self:
             if tx.provider_code != "mobupay" or tx.state not in ("draft", "pending"):
                 continue
             if not tx.provider_reference:
+                continue
+            # Une donnee deja enregistree (par le webhook, en general) attend la tache de
+            # traitement : la relire et la reenregistrer ne ferait que la doubler, et
+            # ecrire la transaction pendant que la tache la verrouille (BUG-00780). Toute
+            # donnee compte, en erreur comprise : Odoo laisse celle-la a une intervention
+            # manuelle (decocher « Failed » dans la fiche), et la reprendre toutes les dix
+            # minutes en accumulerait une par passage. C'est la regle du coeur lui-meme :
+            # `/payment/process` ne traite que si `payment_data_ids` n'est pas vide.
+            if tx.payment_data_ids:
                 continue
             if tx.mobupay_polled_at:
                 age = (fields.Datetime.now() - tx.mobupay_polled_at).total_seconds()
