@@ -6,7 +6,7 @@ en 17/18, `_process` en 19, `_record` en 20) : le controleur, lui, ne change pas
 
 Le webhook est la SEULE source de verite sur l'issue d'un paiement : le retour
 navigateur ne prouve rien, un client pouvant fermer son onglet avant la redirection ou
-la falsifier. Trois exigences, chacune tiree d'un piege reel :
+la falsifier. Quatre exigences, chacune tiree d'un piege reel :
 
   1. Le corps est lu BRUT (`get_data()`), jamais re-serialise : un `json.dumps()`
      change les espaces et l'ordre des cles, donc l'empreinte.
@@ -18,11 +18,21 @@ la falsifier. Trois exigences, chacune tiree d'un piege reel :
   3. Reponse 200 quand l'evenement ne nous concerne pas (sinon Mobupay rejoue
      indefiniment) ; reponse 500 quand NOTRE code echoue, pour que Mobupay rejoue au
      lieu de perdre la confirmation.
+  4. Une erreur de CONCURRENCE PostgreSQL n'est jamais interceptee : elle remonte au
+     cadre d'Odoo, qui annule et REJOUE la requete entiere (`retrying`, cinq essais).
+     Le webhook et le retour arrivent ensemble -- Mobupay met ses webhooks en file
+     avant de rediriger le client --, et les taches de paiement d'Odoo 20 verrouillent
+     la transaction (`FOR UPDATE`) le temps de l'ecrire. Un `except Exception` qui
+     avalait cette erreur laissait la transaction de base INTERROMPUE : l'ecriture
+     suivante levait `InFailedSqlTransaction`, qu'Odoo ne rejoue pas, et le client
+     voyait une page 500 sur un paiement encaisse (BUG-00780). Seul un rejeu voit
+     l'etat reel : apres l'erreur, l'instantane de la requete reste perime.
 """
 
 import json
 import logging
 
+import psycopg2.errors
 from werkzeug.exceptions import Forbidden
 
 from odoo import http
@@ -33,6 +43,17 @@ from ..models import mobupay_api
 from ..models import mobupay_logic as logic
 
 _logger = logging.getLogger(__name__)
+
+#: Les erreurs que le cadre d'Odoo REJOUE (exigence 4). Les classes de psycopg2, et non
+#: la constante d'Odoo, dont le nom et la place changent selon la serie
+#: (`odoo.service.model.PG_CONCURRENCY_ERRORS_TO_RETRY`, des codes, en 17 ;
+#: `...EXCEPTIONS_TO_RETRY` en 18 et 19 ; `odoo.sql_db` en 20). Ce tuple est exactement
+#: le leur, dans les quatre series (releve dans les images officielles le 2026-12-07).
+CONCURRENCE = (
+    psycopg2.errors.LockNotAvailable,
+    psycopg2.errors.SerializationFailure,
+    psycopg2.errors.DeadlockDetected,
+)
 
 
 def verifier(raw_body, headers, tx):
@@ -90,6 +111,8 @@ class MobupayController(http.Controller):
 
         try:
             tx._mobupay_ingest(event.get("data") or {})
+        except CONCURRENCE:
+            raise  # exigence 4 : Odoo rejoue la livraison dans la seconde
         except ValidationError as exc:
             _logger.warning("Mobupay : évènement %s non appliqué : %s", event.get("type"), exc)
             return request.make_response("ignored", status=200)
@@ -123,8 +146,15 @@ class MobupayController(http.Controller):
                     [(champ, "=", valeur), ("provider_code", "=", "mobupay")], limit=1
                 )
         if tx:
+            # Le savepoint confine une erreur de base a la reprise : sans lui, l'`except`
+            # ci-dessous laissait la transaction interrompue, et c'est l'ecriture SUIVANTE
+            # qui cassait la page (BUG-00780). Une erreur de concurrence, elle, remonte :
+            # Odoo rejoue la requete, et le rejeu voit la transaction deja traitee.
             try:
-                tx._mobupay_poll(min_interval_seconds=2)
+                with request.env.cr.savepoint():
+                    tx._mobupay_poll(min_interval_seconds=2)
+            except CONCURRENCE:
+                raise
             except Exception:  # noqa: BLE001 -- jamais casser la page du client
                 _logger.exception("Mobupay : reprise au retour en échec pour %s", tx.reference)
         return request.redirect("/payment/status")

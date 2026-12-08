@@ -76,8 +76,9 @@ class PaymentTransaction(models.Model):
     def _mobupay_poll(self, min_interval_seconds=2):
         """Relit l'etat REEL du paiement aupres de l'API, et l'applique.
 
-        Ne leve JAMAIS : une reprise qui echoue doit laisser la page de statut
-        s'afficher, pas la casser.
+        Une API injoignable ne leve pas : la reprise est abandonnee en silence. Une
+        erreur de BASE, en revanche, remonte : le controleur de retour la confine dans un
+        savepoint, et laisse Odoo rejouer une erreur de concurrence (BUG-00780).
         """
         for tx in self:
             if tx.provider_code != "mobupay" or tx.state not in ("draft", "pending"):
